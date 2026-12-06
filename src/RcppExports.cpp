@@ -11,8 +11,8 @@ Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
 // ewgroup_core_cpp
-Rcpp::List ewgroup_core_cpp(const Rcpp::NumericMatrix& B, const Rcpp::NumericVector& Sigma_hat, const double sigma2, const double gamma, const bool return_jacobian, const bool return_weights);
-RcppExport SEXP _ewgroup_ewgroup_core_cpp(SEXP BSEXP, SEXP Sigma_hatSEXP, SEXP sigma2SEXP, SEXP gammaSEXP, SEXP return_jacobianSEXP, SEXP return_weightsSEXP) {
+Rcpp::List ewgroup_core_cpp(const Rcpp::NumericMatrix& B, const Rcpp::NumericVector& Sigma_hat, const double sigma2, const double gamma, const bool return_jacobian, const bool return_weights, const int threads);
+RcppExport SEXP _ewgroup_ewgroup_core_cpp(SEXP BSEXP, SEXP Sigma_hatSEXP, SEXP sigma2SEXP, SEXP gammaSEXP, SEXP return_jacobianSEXP, SEXP return_weightsSEXP, SEXP threadsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -22,13 +22,31 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< const double >::type gamma(gammaSEXP);
     Rcpp::traits::input_parameter< const bool >::type return_jacobian(return_jacobianSEXP);
     Rcpp::traits::input_parameter< const bool >::type return_weights(return_weightsSEXP);
-    rcpp_result_gen = Rcpp::wrap(ewgroup_core_cpp(B, Sigma_hat, sigma2, gamma, return_jacobian, return_weights));
+    Rcpp::traits::input_parameter< const int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(ewgroup_core_cpp(B, Sigma_hat, sigma2, gamma, return_jacobian, return_weights, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// ewgroup_path_cpp
+Rcpp::List ewgroup_path_cpp(const Rcpp::NumericMatrix& B, const Rcpp::NumericVector& Sigma_hat, const double sigma2, const Rcpp::NumericVector& gammas, const int threads, const bool one_se);
+RcppExport SEXP _ewgroup_ewgroup_path_cpp(SEXP BSEXP, SEXP Sigma_hatSEXP, SEXP sigma2SEXP, SEXP gammasSEXP, SEXP threadsSEXP, SEXP one_seSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const Rcpp::NumericMatrix& >::type B(BSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::NumericVector& >::type Sigma_hat(Sigma_hatSEXP);
+    Rcpp::traits::input_parameter< const double >::type sigma2(sigma2SEXP);
+    Rcpp::traits::input_parameter< const Rcpp::NumericVector& >::type gammas(gammasSEXP);
+    Rcpp::traits::input_parameter< const int >::type threads(threadsSEXP);
+    Rcpp::traits::input_parameter< const bool >::type one_se(one_seSEXP);
+    rcpp_result_gen = Rcpp::wrap(ewgroup_path_cpp(B, Sigma_hat, sigma2, gammas, threads, one_se));
     return rcpp_result_gen;
 END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
-    {"_ewgroup_ewgroup_core_cpp", (DL_FUNC) &_ewgroup_ewgroup_core_cpp, 6},
+    {"_ewgroup_ewgroup_core_cpp", (DL_FUNC) &_ewgroup_ewgroup_core_cpp, 7},
+    {"_ewgroup_ewgroup_path_cpp", (DL_FUNC) &_ewgroup_ewgroup_path_cpp, 6},
     {NULL, NULL, 0}
 };
 

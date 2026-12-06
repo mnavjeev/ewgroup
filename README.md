@@ -1,70 +1,84 @@
 # ewgroup
 
-`ewgroup` implements the exponentially weighted grouped-heterogeneity estimator
-from the associated paper. It takes naive cell-specific estimates as input,
-uses scaled covariance estimates to form exponential weights, and combines the
-weighted estimator with the naive estimator using a feasible SURE rule.
+`ewgroup` improves noisy estimates computed separately for many cells (teachers,
+schools, regions, values of a discrete covariate) by pooling each cell with the
+cells whose estimates look similar. It implements the estimator in
+Chetverikov, Navjeevan and Voronin (2026), "An Adaptive Grouped-Heterogeneity
+Estimator for Cross-Sectional Data."
 
-## Example
+Stein's unbiased risk estimate decides how far to move toward the pooled
+values, so the estimates move only as far as that is expected to lower the
+mean squared error. When pooling is not expected to help, the estimates are
+left nearly unchanged.
+
+## Installation
+
+```r
+# install.packages("remotes")
+remotes::install_github("mnavjeev/ewgroup", build_vignettes = TRUE)
+```
+
+`build_vignettes = TRUE` also installs the introduction that
+`vignette("ewgroup")` opens. Building it needs the knitr and rmarkdown
+packages.
+
+## Usage
+
+If you have one estimate and one standard error per cell:
 
 ```r
 library(ewgroup)
 
-beta_hat <- c(-1.2, -1.0, 0.4, 0.35, 1.1)
-Sigma_hat <- c(1.1, 0.9, 1.0, 1.2, 0.95)
-
-fit <- ewgroup(beta_hat, Sigma_hat, sigma2 = 0.05)
-coef(fit)
+fit <- ewgroup(estimate, se = se)
+fit            # tuning choices and estimated gain
+coef(fit)      # final estimates
 ```
 
-For vector-valued cell coefficients, pass a `J x d` matrix of naive estimates
-and either a list of covariance matrices or a `d x d x J` array:
+The method treats the cell estimates as independent across cells; it does
+not account for correlation between estimates that share data, such as fixed
+effects from one regression.
+
+If you have the underlying data, `ewgroup_lm()` fits a regression in each cell
+and pools the coefficients:
 
 ```r
-B <- rbind(
-  c(-1.0, 0.2),
-  c(-0.9, 0.1),
-  c(0.7, -0.4)
-)
-Sigma <- replicate(3, diag(c(1, 1.5)), simplify = "array")
-
-fit <- ewgroup(B, Sigma, sigma2 = 0.1)
-fitted(fit)
+fit <- ewgroup_lm(score ~ treated, data = students, group = school)
+summary(fit)
+coef(fit)      # one row per school
 ```
 
-If `gamma` is omitted, the package uses
-`0.2 / (d * max_j lambda_max(Sigma_hat_j))`, where `d` is the coefficient
-dimension.
-
-By default, `ewgroup()` skips materializing the full cell-level derivative
-object. Set `return_derivative = TRUE` when those derivative matrices are
-needed.
-
-
-If you have estimates and their standard errors, pass their squared standard
-errors as covariances with `sigma2 = 1`:
+For several coefficients per cell, pass a matrix of estimates (one row per cell)
+and a list of covariance matrices:
 
 ```r
-se_hat <- c(0.2, 0.25, 0.18, 0.3, 0.22)
-fit <- ewgroup(beta_hat, se_hat^2, sigma2 = 1)
+fit <- ewgroup(B, V)
 ```
 
-For large jobs, keep `return_weights = FALSE` (the default). Both the compiled
-core and pure R fallback process one target cell at a time, using memory
-proportional to `J * d^2`, including when `return_derivative = TRUE`. Computation
-still grows quadratically in `J`; requesting all weights adds about `8 * J^2`
-bytes (20 GB for 50,000 cells). The compiled implementation supports R's usual
-interrupt command during long calculations.
+## Choosing the tuning parameter
 
-Covariance matrices must be nonempty and share one dimension. Checks for
-symmetry and positive semidefiniteness use `sqrt(.Machine$double.eps)` relative
-to each matrix's largest absolute entry. Tiny negative eigenvalues attributable
-to roundoff in full matrices are projected to zero; negative scalar or diagonal
-variances are rejected. Nonzero off-diagonal entries are always retained.
+`gamma` controls how local the pooling is. By default it is chosen from a
+grid using Stein's unbiased risk estimate, with a one-standard-error rule that
+favors wider pooling. `gamma = "rule"` uses the fixed rule of thumb from the
+paper instead.
 
-The SURE calculation uses the smoothing displacement directly and rescales its
-norm before choosing `alpha`. Changing common measurement units or adding a
-common shift therefore preserves the smoothing decision up to rounding. With
-exactly zero displacement, `alpha = 0`. Nonfinite intermediate results produce
-an error asking for rescaled inputs; extremely small `sure_A` and `sure_D`
-may underflow to zero while their scale-aware ratio remains usable.
+The paper's theory treats `gamma` as fixed and does not yet cover choosing it
+from the data. Use `gamma = "rule"` if you need the setting the theory covers.
+In the authors' simulations based on the paper's designs (not reported in the
+paper), with 80 or more cells the data-driven choice was never worse on
+average than the cell-by-cell estimates, close to the rule of thumb where that
+rule works well, and much better where it does not. With 40 or fewer cells it is noisy, and `gamma = "rule"` was often
+better.
+
+## Learn more
+
+`vignette("ewgroup")` walks through a complete example. `?ewgroup` gives the
+formulas and all options; `?ewgroup_lm` covers raw data.
+
+A Stata version is available at <https://github.com/mnavjeev/ewgroup_stata>.
+
+## Citation
+
+```
+Chetverikov, D., Navjeevan, M. and Voronin, A. (2026). An Adaptive
+Grouped-Heterogeneity Estimator for Cross-Sectional Data. Working paper.
+```

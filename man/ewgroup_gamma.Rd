@@ -2,24 +2,26 @@
 % Please edit documentation in R/ewgroup.R
 \name{ewgroup_gamma}
 \alias{ewgroup_gamma}
-\title{Data-Driven Default for Gamma}
+\title{Rule-of-thumb tuning parameter}
 \usage{
 ewgroup_gamma(Sigma_hat, factor = 0.2)
 }
 \arguments{
-\item{Sigma_hat}{Scaled covariance estimates in any format accepted by
-\code{\link[=ewgroup]{ewgroup()}}.}
+\item{Sigma_hat}{Covariances in any form accepted by \code{\link[=ewgroup]{ewgroup()}}.}
 
-\item{factor}{Positive scalar multiplier. The default \code{0.2} corresponds to
-\verb{gamma = 0.2 / (d * max_j lambda_max(Sigma_hat[[j]]))}, where \code{d} is the
-covariance-matrix dimension.}
+\item{factor}{Positive multiplier, 0.2 by default.}
 }
 \value{
-A positive scalar tuning parameter.
+A positive number.
 }
 \description{
-Compute the default tuning parameter used by \code{\link[=ewgroup]{ewgroup()}}.
+Computes \verb{factor / (d * max_j lambda_max(Sigma_hat[[j]]))}, the value used
+by \code{ewgroup(..., gamma = "rule")}. Here \code{d} is the number of coefficients
+per cell. Larger values of \code{factor} make the pooling more local; the result
+must stay below \verb{1 / max_j lambda_max(Sigma_hat[[j]])}, so \code{factor} must be
+less than \code{d}.
 }
 \examples{
 ewgroup_gamma(c(0.9, 1.1, 1.0))
+ewgroup_gamma(list(diag(2), diag(c(1, 3))))
 }

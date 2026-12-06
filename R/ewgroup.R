@@ -1,151 +1,302 @@
-#' Exponentially Weighted Grouped-Heterogeneity Estimator
+#' Adaptive grouped-heterogeneity estimator
 #'
-#' Estimate grouped heterogeneity from noisy preliminary cell-specific estimates.
-#' The function implements the exponentially weighted estimator and SURE
-#' recombination described in the accompanying paper. Users provide the naive
-#' estimates and scaled covariance estimates; the function returns the final
-#' adaptive estimator.
+#' Pools noisy cell-level estimates toward the estimates of similar cells, and
+#' lets the data decide how much pooling to do. Use `ewgroup()` when you
+#' already have one estimate per cell together with its standard error or
+#' covariance matrix. If you have the underlying observations instead, use
+#' [ewgroup_lm()], which runs the cell-by-cell regressions for you.
 #'
-#' @param beta_hat A numeric vector of length `J` for scalar effects or a
-#'   numeric `J x d` matrix for vector-valued coefficients.
-#' @param Sigma_hat Scaled covariance estimates. For scalar effects, provide a
-#'   numeric vector of length `J`. For vector coefficients, provide either a
-#'   length-`J` list of `d x d` matrices or a `d x d x J` array.
-#' @param sigma2 Positive scalar scale parameter. The covariance of
-#'   `beta_hat[j, ]` is interpreted as `sigma2 * Sigma_hat[[j]]`.
-#' @param gamma Positive scalar tuning parameter. If `NULL`, the default is
-#'   `0.2 / (d * max_j lambda_max(Sigma_hat[[j]]))`, where `d` is the
-#'   coefficient dimension.
-#' @param return_weights Logical; if `TRUE`, include the full `J x J` matrix of
-#'   exponential weights in the returned object.
-#' @param return_derivative Logical; if `TRUE`, include the cell-level derivative
-#'   object in the returned object and diagnostics. The default `FALSE` skips
-#'   materializing full Jacobian matrices when only the final estimate and SURE
-#'   diagnostics are needed.
+#' @param beta_hat Cell-level estimates: a numeric vector with one entry per
+#'   cell, or a matrix with one row per cell and one column per coefficient.
+#' @param Sigma_hat Covariance of the estimates, up to the scale `sigma2` (see
+#'   Details). For a vector `beta_hat`, a numeric vector of variances divided
+#'   by `sigma2` (with the default `sigma2 = 1`, simply the squared standard
+#'   errors; to pass standard errors, use `se =`). For a
+#'   matrix `beta_hat` with `d` columns, a list of `d x d` matrices or a
+#'   `d x d x J` array, one matrix per cell. Leave it out if you supply `se`.
+#' @param sigma2 Scale of the covariance: the covariance of cell `j`'s estimate
+#'   is `sigma2 * Sigma_hat[[j]]`. Keep the default of 1 when `Sigma_hat`
+#'   holds ordinary variances or covariance matrices. Changing `sigma2` while
+#'   keeping `Sigma_hat` changes the covariance and so the results; how a
+#'   given covariance is split between the two matters only if `gamma` is a
+#'   number or `gamma_grid` is supplied.
+#' @param gamma Tuning parameter controlling how local the pooling is. One of
+#'   * `"sure"` (the default): choose it from `gamma_grid` using Stein's
+#'     unbiased risk estimate (SURE) and the one-standard-error rule (see
+#'     Details);
+#'   * `"sure_min"`: the value in `gamma_grid` with the smallest SURE;
+#'   * `"rule"`: the rule of thumb `0.2 / (d * max_j lambda_max(Sigma_hat[[j]]))`
+#'     from the paper;
+#'   * a positive number, used as is. It must satisfy
+#'     `gamma * max_j lambda_max(Sigma_hat[[j]]) < 1`.
+#' @param return_weights If `TRUE`, return the `J x J` matrix of pooling
+#'   weights. It needs about `8 * J^2` bytes.
+#' @param return_derivative If `TRUE`, return the derivative of each cell's
+#'   pooled estimate with respect to its own original estimate.
+#' @param se Standard errors of a vector `beta_hat`, as an alternative to
+#'   `Sigma_hat`. They are the full standard errors whatever `sigma2` is
+#'   (`Sigma_hat = se^2 / sigma2`), as with the `se()` and `variance()`
+#'   options of the Stata version.
+#' @param gamma_grid Candidate values of `gamma` for `"sure"` and
+#'   `"sure_min"`. Each must be below `1 / L`, where
+#'   `L = max_j lambda_max(Sigma_hat[[j]])`; the values are sorted and
+#'   duplicates dropped. The default is 20 values, evenly spaced on the log
+#'   scale, from `0.005 / L` to `0.9 / L`. It cannot be combined with
+#'   `gamma = "rule"` or a number.
+#' @param threads Number of threads. The default uses
+#'   `getOption("ewgroup.threads")` if set, otherwise half the available cores
+#'   for problems with at least 1000 cells and one thread for smaller ones.
+#'   Results do not depend on the number of threads.
 #'
-#' @details The implementation uses memory linear in the number of cells when
-#'   `return_weights = FALSE`, including when derivatives are requested. Runtime
-#'   remains quadratic in the number of cells. A full weights matrix requires
-#'   approximately `8 * J^2` bytes. Both the compiled and pure R implementations
-#'   use this streaming calculation.
+#' @details
+#' Write \eqn{\hat\beta_j}{b_j} for the estimate of cell \eqn{j}, with
+#' covariance \eqn{\sigma^2\hat\Sigma_j}{sigma2 * Sigma_j}. The pooled
+#' estimate for cell \eqn{j} is a weighted average of all cells,
+#' \deqn{\tilde\beta_j = (I - \Gamma_j)^{-1}\Big(\sum_k \omega_{jk}\hat\beta_k
+#'   - \Gamma_j\hat\beta_j\Big),}{tilde_j = (I - Gamma_j)^(-1) (sum_k w_jk b_k - Gamma_j b_j),}
+#' with weights
+#' \deqn{\omega_{jk} \propto \exp\big(-(\hat\beta_j - \hat\beta_k)'\Omega_k
+#'   (\hat\beta_j - \hat\beta_k) / (2\sigma^2)\big),}{w_jk proportional to exp(-(b_j - b_k)' Omega_k (b_j - b_k) / (2 sigma2)),}
+#' scaled to sum to one over \eqn{k}, where \eqn{\Omega_k = \gamma(I -
+#' \gamma\hat\Sigma_k)^{-1}}{Omega_k = gamma (I - gamma Sigma_k)^(-1)} and
+#' \eqn{\Gamma_j = \gamma\sum_k \omega_{jk}\hat\Sigma_k}{Gamma_j = gamma
+#' sum_k w_jk Sigma_k}. Cells whose estimates are close get large weights.
+#' Because the weight on cell \eqn{k} depends on its own noise, a cell whose
+#' noise happens to bring its estimate close to \eqn{\hat\beta_j}{b_j} gets
+#' extra weight, so the weighted average is biased toward
+#' \eqn{\hat\beta_j}{b_j}. The \eqn{\Gamma_j}{Gamma_j} terms remove this
+#' bias. The final estimate is
+#' \deqn{\hat\theta_j = \alpha\tilde\beta_j + (1 - \alpha)\hat\beta_j,}{theta_j = alpha tilde_j + (1 - alpha) b_j,}
+#' where \eqn{\alpha \in [0, 1]}{0 <= alpha <= 1} minimizes Stein's unbiased
+#' risk estimate (SURE). If pooling is not expected to help,
+#' \eqn{\alpha}{alpha} is small and the estimates stay close to the originals.
+#' A large \eqn{\alpha}{alpha} is not by itself evidence of groups: when the
+#' true values are close together relative to the noise, pooling toward the
+#' overall mean helps even without groups, and \eqn{\alpha}{alpha} can be
+#' near 1.
 #'
-#'   Covariance matrices must have a common nonzero dimension. Symmetry and
-#'   positive semidefiniteness are checked relative to each matrix's largest
-#'   absolute entry with tolerance `sqrt(.Machine$double.eps)`. Tolerated negative
-#'   eigenvalues in full matrices are projected to zero; diagonal variances must
-#'   be nonnegative. SURE uses a scaled displacement norm, with `alpha = 0` for
-#'   exactly zero displacement. Nonfinite numerical intermediates produce a
-#'   rescaling error. Diagnostics smaller than machine precision may underflow
-#'   to zero without changing the scale-aware mixing ratio.
+#' The method treats the cell estimates as independent across cells and
+#' approximately normal, with the covariance you supply. Estimates that share
+#' data are correlated across cells; examples are fixed effects from one
+#' regression (measured against a common base category or with common
+#' controls) and estimates whose clustered standard errors span cells.
+#' Neither the pooling nor SURE accounts for such correlation.
 #'
-#' @return An object of class `"ewgroup_fit"` with the final estimate `theta`,
-#'   the exponentially weighted estimate `tilde`, the SURE mixing weight
-#'   `alpha`, the tuning parameter `gamma`, and diagnostics.
-#' @aliases coef.ewgroup_fit fitted.ewgroup_fit print.ewgroup_fit
-#' The package imports `coef()` and `fitted()` from R's standard `stats`
-#' package so this object works with the usual R commands for extracting
-#' estimates. Those commands are standard "generic" functions: R chooses the
-#' method below because the returned object has class `"ewgroup_fit"`.
-#' @importFrom stats coef fitted
-#' @export
+#' Smaller values of `gamma` pool more widely; as `gamma` goes to zero every
+#' cell is pulled toward the overall mean. With `gamma = "sure"`, SURE is
+#' computed at each value in `gamma_grid`, each time with its own best
+#' `alpha`. Among the values whose estimated risk is within one standard
+#' error of the minimum, the smallest (the widest pooling) is used. The
+#' standard error treats the cells' contributions to SURE as independent. Use
+#' `gamma = "sure_min"` for the minimizer itself.
+#'
+#' In simulations based on the paper's designs (run by the authors and not
+#' reported in the paper; the code is in the `simulations/sure_gamma` folder
+#' of the source repository), with 80 or more cells this choice was never
+#' worse on average than the cell-by-cell estimates, close to the rule of
+#' thumb where that rule works well, and much better where it does not, for
+#' example with well-separated groups and few observations per cell. With 40
+#' or fewer cells the choice is noisy: in designs without groups the final
+#' estimates were up to 5 percent worse than the cell-by-cell estimates, and
+#' `gamma = "rule"` was often better. The printed results add a note when
+#' there are 40 or fewer cells.
+#'
+#' The paper's theory covers a `gamma` fixed in advance; it does not yet
+#' cover a `gamma` chosen from the data. Use `gamma = "rule"` or a fixed
+#' number for the setting the theory covers.
+#'
+#' The reported risk ratio is itself an estimate. It is evaluated at the
+#' `alpha` that minimizes it and, when `gamma` is chosen by SURE, at a `gamma`
+#' chosen from the same estimates, so it tends to be optimistic. The gap is small with `gamma = "rule"` or a fixed number unless
+#' there are few cells. It is larger when `gamma` is chosen by SURE, often by
+#' a lot when there are few cells. Because SURE is noisy, the ratio can even be
+#' negative.
+#'
+#' The package does not compute standard errors for the final estimates.
+#' The standard errors of the original estimates do not apply to them.
+#'
+#' Only the product `sigma2 * Sigma_hat` matters unless `gamma` is a number
+#' or `gamma_grid` is supplied, so for estimates with standard errors
+#' `ewgroup(beta_hat, se = se)` is all you need.
+#'
+#' With several coefficients per cell, the distance between two cells adds up
+#' the differences in all coefficients, so the results depend on the units of
+#' the coefficients: rescaling one of them (for example, by measuring a
+#' regressor in different units) changes every final estimate, `alpha` and
+#' the risk ratio. Put the coefficients on comparable scales, for example
+#' by dividing each regressor by its standard deviation, before pooling.
+#'
+#' The calculation compares every pair of cells, so time grows with `J^2`
+#' (and with the number of grid points when `gamma = "sure"`). Memory grows
+#' only linearly in `J` unless `return_weights = TRUE`.
+#'
+#' @return An object of class `"ewgroup_fit"`, a list with components
+#' \describe{
+#'   \item{theta}{Final estimates, shaped like `beta_hat`.}
+#'   \item{tilde}{Pooled estimates \eqn{\tilde\beta_j}{tilde_j} before blending.}
+#'   \item{beta_hat}{The input estimates.}
+#'   \item{alpha}{Weight on the pooled estimates. It is 0 when the pooled
+#'     estimates equal the originals.}
+#'   \item{alpha_unconstrained}{The SURE minimizer before restricting it to
+#'     \eqn{[0, 1]}.}
+#'   \item{gamma, gamma_method}{The tuning parameter used and how it was set
+#'     (`"sure"`, `"sure_min"`, `"rule"` or `"fixed"`).}
+#'   \item{sigma2}{The scale parameter.}
+#'   \item{risk_ratio}{SURE estimate of the risk of `theta` divided by the risk
+#'     of `beta_hat`. Values below 1 mean the pooling is expected to help.}
+#'   \item{sure_A, sure_D}{Coefficients of the SURE criterion
+#'     \eqn{\alpha^2 A + 2\alpha D}{alpha^2 A + 2 alpha D}, up to a constant.}
+#'   \item{sure_path}{When `gamma` is chosen by SURE, a data frame with one
+#'     row per grid value: `gamma`, `alpha`, `risk_ratio`, and `se_diff`, the
+#'     standard error of the difference between that risk ratio and the
+#'     smallest one (used by the one-standard-error rule; `NA` when
+#'     `gamma = "sure_min"`). Otherwise `NULL`.}
+#'   \item{weights}{The `J x J` weight matrix (row `j` holds the weights used
+#'     for cell `j`), if requested.}
+#'   \item{derivative}{If requested, the derivatives
+#'     \eqn{\partial\tilde\beta_j/\partial\hat\beta_j}{d tilde_j / d b_j}: a vector for scalar
+#'     estimates, otherwise a list of `d x d` matrices. Either is named by
+#'     cell if `beta_hat` has cell names.}
+#'   \item{diagnostics}{A list with `max_lambda`, the largest eigenvalue of
+#'     the `Sigma_hat` matrices (`gamma` must be below `1 / max_lambda`);
+#'     `lambda_max`, the largest eigenvalue for each cell; `naive_risk`, the
+#'     estimated risk of `beta_hat`, `sigma2 * sum_j tr(Sigma_hat[[j]])`;
+#'     `derivative_trace`, the trace of `Sigma_hat[[j]] %*% derivative[[j]]`
+#'     for each cell, which SURE uses; and `jacobian`, the derivative
+#'     matrices, if `return_derivative = TRUE`.}
+#'   \item{call}{The matched call.}
+#' }
+#'
+#' @references Chetverikov, D., Navjeevan, M. and Voronin, A. (2026). An
+#'   Adaptive Grouped-Heterogeneity Estimator for Cross-Sectional Data.
+#'   Working paper.
+#'
+#' @seealso [ewgroup_lm()] for raw data; [coef.ewgroup_fit()] and
+#'   [summary.ewgroup_fit()] for results.
 #'
 #' @examples
-#' beta_hat <- c(-1.2, -1.0, 0.4, 0.35, 1.1)
-#' Sigma_hat <- c(1.1, 0.9, 1.0, 1.2, 0.95)
-#' fit <- ewgroup(beta_hat, Sigma_hat, sigma2 = 0.05)
-#' coef(fit)
-ewgroup <- function(beta_hat, Sigma_hat, sigma2, gamma = NULL,
-                    return_weights = FALSE, return_derivative = FALSE) {
-  # Save the user's original command. The print method and debugging output can
-  # then show exactly how the fit was requested.
+#' # Sixty noisy estimates that fall into three groups
+#' set.seed(3)
+#' truth <- rep(c(-1, 0, 1), each = 20)
+#' se <- runif(60, 0.2, 0.4)
+#' estimate <- truth + rnorm(60, sd = se)
+#'
+#' fit <- ewgroup(estimate, se = se)
+#' fit
+#' head(cbind(estimate, final = coef(fit), truth))
+#'
+#' # Mean squared error of the original and final estimates
+#' c(original = mean((estimate - truth)^2),
+#'   final = mean((coef(fit) - truth)^2))
+#'
+#' # The same with a fixed tuning parameter
+#' ewgroup(estimate, se = se, gamma = "rule")
+#'
+#' # Two coefficients per cell, each with a 2 x 2 covariance matrix
+#' B <- cbind(b1 = truth, b2 = -truth) + matrix(rnorm(120, sd = 0.3), 60)
+#' V <- replicate(60, diag(0.09, 2), simplify = FALSE)
+#' head(coef(ewgroup(B, V)))
+#' @export
+ewgroup <- function(beta_hat, Sigma_hat, sigma2 = 1, gamma = "sure",
+                    return_weights = FALSE, return_derivative = FALSE,
+                    se = NULL, gamma_grid = NULL, threads = NULL) {
   call <- match.call()
-
-  # Internally the estimator always works with a numeric table:
-  # one row per cell and one column per coefficient. A plain vector is treated
-  # as a one-column table, and `beta` keeps enough information to restore the
-  # user's original vector or matrix shape before returning results.
   beta <- as_beta_matrix(beta_hat)
   B <- beta$matrix
   J <- nrow(B)
   d <- ncol(B)
 
-  # These two options must be single TRUE/FALSE values. This prevents mistakes
-  # such as passing NA or a longer vector, where R might otherwise silently use
-  # only part of the input.
-  if (!is_scalar_logical(return_weights)) {
-    stop("return_weights must be TRUE or FALSE.", call. = FALSE)
-  }
-  if (!is_scalar_logical(return_derivative)) {
-    stop("return_derivative must be TRUE or FALSE.", call. = FALSE)
+  check_flag(return_weights, "return_weights")
+  check_flag(return_derivative, "return_derivative")
+  check_positive_scalar(sigma2, "sigma2")
+  threads <- resolve_threads(threads, J)
+
+  if (!is.null(se)) {
+    if (!missing(Sigma_hat)) {
+      stop("Supply either Sigma_hat or se, not both.", call. = FALSE)
+    }
+    if (d != 1L) {
+      stop("se is for a vector beta_hat; use Sigma_hat for several coefficients.",
+           call. = FALSE)
+    }
+    se <- drop_1d_array(se)
+    if (!is.numeric(se) || (!is.null(dim(se)) && NCOL(se) != 1L)) {
+      stop("se must be a numeric vector.", call. = FALSE)
+    }
+    if (length(se) != J) {
+      stop("se must have one entry per estimate (", J, "), not ", length(se), ".",
+           call. = FALSE)
+    }
+    check_names_match(rownames(B), names(se), "se")
+    labels <- rownames(B) %||% names(se)
+    se <- as.numeric(se)
+    bad <- !is.finite(se) | se < 0
+    if (any(bad)) {
+      stop("se must contain finite, nonnegative values; see ",
+           which_cells(bad, labels), ".", call. = FALSE)
+    }
+    Sigma_hat <- se^2 / sigma2
+    if (any(!is.finite(Sigma_hat)) || any(Sigma_hat == 0 & se > 0)) {
+      stop("se^2 / sigma2 is not representable; rescale beta_hat and se.",
+           call. = FALSE)
+    }
+  } else if (missing(Sigma_hat)) {
+    stop("Supply the covariance of beta_hat through Sigma_hat or se.", call. = FALSE)
   }
 
-  # `sigma2` is the overall noise scale. It must be one positive number because
-  # the cell-specific covariance information is supplied separately in
-  # `Sigma_hat`.
-  if (!is.numeric(sigma2) || length(sigma2) != 1L ||
-      !is.finite(sigma2) || sigma2 <= 0) {
-    stop("sigma2 must be a positive scalar.", call. = FALSE)
-  }
-
-  # Accept the covariance input in several user-friendly forms, then convert it
-  # to one common form: a list with one covariance matrix per cell. The helper
-  # also records the largest eigenvalue for each covariance matrix. An
-  # eigenvalue is a number that describes how large the covariance matrix can
-  # make a direction; here we only need the largest one to keep `gamma` safe.
-  covariances <- normalize_covariances(Sigma_hat, J = J, d = d)
-
-  # If the user does not choose `gamma`, use the documented default. Otherwise,
-  # check that the supplied value is one positive number.
-  if (is.null(gamma)) {
-    gamma <- default_gamma(d, max(covariances$lambda_max), 0.2)
-  } else if (!is.numeric(gamma) || length(gamma) != 1L ||
-             !is.finite(gamma) || gamma <= 0) {
-    stop("gamma must be a positive scalar.", call. = FALSE)
-  }
-
-  # The formulas below contain inverse matrices based on `gamma`. This check
-  # rules out values of `gamma` that would make those inverses unstable or
-  # impossible to compute.
+  covariances <- normalize_covariances(Sigma_hat, J = J, d = d, labels = rownames(B))
+  if (is.null(se)) check_names_match(rownames(B), covariance_names(Sigma_hat), "Sigma_hat")
   max_lambda <- max(covariances$lambda_max)
-  if (gamma * max_lambda >= 1) {
-    stop(
-      "gamma must satisfy gamma * max_j lambda_max(Sigma_hat[[j]]) < 1.",
-      call. = FALSE
+  tuning <- resolve_gamma(gamma, gamma_grid, d, max_lambda)
+  if (J == 1L) {
+    warning("Only one cell, so there is nothing to pool; the estimate is ",
+            "returned unchanged.", call. = FALSE)
+  }
+  Sigma <- covariance_list_to_array(covariances$matrices)
+
+  path <- NULL
+  if (tuning$method %in% c("sure", "sure_min")) {
+    path <- ewgroup_path_cpp(B, Sigma, sigma2, tuning$grid, threads,
+                             one_se = tuning$method == "sure")
+    gamma <- tuning$grid[path$best]
+    core <- if (return_weights || return_derivative) {
+      ewgroup_core_cpp(B, Sigma, sigma2, gamma, return_derivative,
+                       return_weights, threads)
+    } else {
+      path$fit
+    }
+  } else {
+    gamma <- tuning$gamma
+    core <- ewgroup_core_cpp(B, Sigma, sigma2, gamma, return_derivative,
+                             return_weights, threads)
+  }
+
+  theta <- B + core$alpha * core$adjustment
+  if (any(!is.finite(theta))) {
+    stop("Nonfinite numerical result; rescale beta_hat and its covariance.",
+         call. = FALSE)
+  }
+
+  derivative <- NULL
+  if (return_derivative) {
+    derivative <- if (d == 1L) {
+      vapply(core$jacobian, function(x) x[1L, 1L], numeric(1L))
+    } else {
+      core$jacobian
+    }
+    names(derivative) <- rownames(B)
+  }
+
+  sure_path <- NULL
+  if (!is.null(path)) {
+    sure_path <- data.frame(
+      gamma = path$gamma,
+      alpha = path$alpha,
+      risk_ratio = path$risk_ratio,
+      se_diff = path$se
     )
   }
 
-  # Do the numerical work in the core routine. The core returns the
-  # exponentially weighted estimate (`tilde`), the data-driven mixing weight
-  # (`alpha`), and optional details such as the full weights and derivative
-  # matrices.
-  core <- ewgroup_core(
-    B = B,
-    Sigma = covariances$matrices,
-    sigma2 = sigma2,
-    gamma = gamma,
-    return_jacobian = return_derivative,
-    return_weights = return_weights
-  )
-
-  # The final estimate is a blend of the smoothed estimate and the original
-  # cell estimate. When `alpha` is 1 the result is fully smoothed; when it is 0
-  # the result is the original input.
-  theta <- B + core$alpha * core$adjustment
-  check_numerical_finite(theta)
-
-  # The derivative object can be large for vector-valued estimates. Keep it out
-  # of the returned object unless the user asked for it. For scalar estimates,
-  # each derivative is only one number, so return a simple vector.
-  derivative <- if (!return_derivative) {
-    NULL
-  } else if (d == 1L) {
-    vapply(core$jacobian, function(x) x[1L, 1L], numeric(1L))
-  } else {
-    core$jacobian
-  }
-
-  # Build the result list. Values that have the same shape as `beta_hat` are
-  # converted back to the user's original vector or matrix form.
   out <- list(
     theta = restore_beta_shape(theta, beta),
     tilde = restore_beta_shape(core$tilde, beta),
@@ -153,357 +304,314 @@ ewgroup <- function(beta_hat, Sigma_hat, sigma2, gamma = NULL,
     alpha = core$alpha,
     alpha_unconstrained = core$alpha_unconstrained,
     gamma = gamma,
+    gamma_method = tuning$method,
     sigma2 = sigma2,
+    risk_ratio = core$risk_ratio,
     sure_A = core$sure_A,
     sure_D = core$sure_D,
+    sure_path = sure_path,
     derivative = derivative,
     diagnostics = list(
       max_lambda = max_lambda,
       lambda_max = covariances$lambda_max,
-      sure_A = core$sure_A,
-      sure_D = core$sure_D,
+      naive_risk = core$naive_risk,
+      derivative_trace = core$derivative_trace,
       jacobian = if (return_derivative) core$jacobian else NULL
     ),
     call = call
   )
-
-  # The weights are a J by J table. Row j contains the weights used when
-  # smoothing cell j. If the input estimates had names, reuse them as row and
-  # column labels so the table is easier to read.
   if (return_weights) {
     out$weights <- core$weights
-    row_labels <- rownames(B)
-    if (!is.null(row_labels)) {
-      dimnames(out$weights) <- list(row_labels, row_labels)
-    }
+    labels <- rownames(B)
+    if (!is.null(labels)) dimnames(out$weights) <- list(labels, labels)
   }
-
-  # Giving the list a class lets R dispatch `print()`, `coef()`, and `fitted()`
-  # to the methods defined below.
   class(out) <- "ewgroup_fit"
   out
 }
 
-#' Data-Driven Default for Gamma
+#' Rule-of-thumb tuning parameter
 #'
-#' Compute the default tuning parameter used by [ewgroup()].
+#' Computes `factor / (d * max_j lambda_max(Sigma_hat[[j]]))`, the value used
+#' by `ewgroup(..., gamma = "rule")`. Here `d` is the number of coefficients
+#' per cell. Larger values of `factor` make the pooling more local; the result
+#' must stay below `1 / max_j lambda_max(Sigma_hat[[j]])`, so `factor` must be
+#' less than `d`.
 #'
-#' @param Sigma_hat Scaled covariance estimates in any format accepted by
-#'   [ewgroup()].
-#' @param factor Positive scalar multiplier. The default `0.2` corresponds to
-#'   `gamma = 0.2 / (d * max_j lambda_max(Sigma_hat[[j]]))`, where `d` is the
-#'   covariance-matrix dimension.
+#' @param Sigma_hat Covariances in any form accepted by [ewgroup()].
+#' @param factor Positive multiplier, 0.2 by default.
 #'
-#' @return A positive scalar tuning parameter.
+#' @return A positive number.
 #' @export
 #'
 #' @examples
 #' ewgroup_gamma(c(0.9, 1.1, 1.0))
+#' ewgroup_gamma(list(diag(2), diag(c(1, 3))))
 ewgroup_gamma <- function(Sigma_hat, factor = 0.2) {
-  # `factor` controls how aggressive the default smoothing can be. It is kept
-  # positive so the resulting `gamma` is positive too.
-  if (!is.numeric(factor) || length(factor) != 1L ||
-      !is.finite(factor) || factor <= 0) {
-    stop("factor must be a positive scalar.", call. = FALSE)
-  }
-
-  # Reuse the same covariance checker used by `ewgroup()`. This lets users pass
-  # a vector, a list of matrices, or a 3D array here as well.
+  check_positive_scalar(factor, "factor")
   covariances <- normalize_covariances(Sigma_hat)
   d <- nrow(covariances$matrices[[1L]])
-  max_lambda <- max(covariances$lambda_max)
+  if (factor >= d) {
+    stop("factor must be less than d, the number of coefficients per cell ",
+         "(here ", d, ").", call. = FALSE)
+  }
+  default_gamma(d, max(covariances$lambda_max), factor)
+}
 
-  default_gamma(d, max_lambda, factor)
+# ---------------------------------------------------------------------------
+# Internal helpers
+
+# Default SURE grid, expressed as c = gamma * max_j lambda_max(Sigma_hat_j).
+default_c_grid <- function() {
+  exp(seq(log(0.005), log(0.9), length.out = 20L))
 }
 
 default_gamma <- function(d, max_lambda, factor) {
-  # If all covariance information is zero, the default formula would divide by
-  # zero. In that case the data do not provide a scale for `gamma`.
   if (!is.finite(max_lambda) || max_lambda <= 0) {
-    stop(
-      "Sigma_hat must have at least one positive eigenvalue to compute gamma.",
-      call. = FALSE
-    )
+    stop("All covariances are zero, so gamma cannot be chosen from them; ",
+         "supply a numeric gamma.", call. = FALSE)
   }
-
-  # Scale by both the coefficient dimension and the largest covariance
-  # eigenvalue, matching the paper's gamma proportional to 1 / d regime while
-  # retaining invariance to a common rescaling of the covariance matrices.
   gamma <- (factor / d) / max_lambda
   if (!is.finite(gamma) || gamma <= 0) {
-    stop("Default gamma is not representable; rescale Sigma_hat.", call. = FALSE)
+    stop("The default gamma is not representable; rescale Sigma_hat.", call. = FALSE)
   }
   gamma
 }
 
-#' @export
-coef.ewgroup_fit <- function(object,
-                             component = c("theta", "tilde", "naive"), ...) {
-  # `match.arg()` checks the user's choice and also fills in the default choice,
-  # which is "theta". It prevents misspelled component names from being silently
-  # accepted.
-  component <- match.arg(component)
-
-  # Return the requested estimate:
-  # theta = final blended estimate,
-  # tilde = exponentially weighted estimate before final blending,
-  # naive = original cell estimate supplied by the user.
-  switch(
-    component,
-    theta = object$theta,
-    tilde = object$tilde,
-    naive = object$beta_hat
-  )
-}
-
-#' @export
-fitted.ewgroup_fit <- function(object, ...) {
-  # The "fitted" value for this estimator is the final estimate.
-  object$theta
-}
-
-#' @export
-print.ewgroup_fit <- function(x, ...) {
-  # Keep printing short: show the size of the problem and the two main tuning
-  # outputs, then return the object invisibly so it can still be reused.
-  theta_dim <- dim(as.matrix(x$theta))
-  cat("Exponentially weighted grouped estimator\n")
-  cat("  cells: ", theta_dim[1L], "\n", sep = "")
-  cat("  dimension: ", theta_dim[2L], "\n", sep = "")
-  cat("  gamma: ", format(signif(x$gamma, 6L)), "\n", sep = "")
-  cat("  alpha: ", format(signif(x$alpha, 6L)), "\n", sep = "")
-  invisible(x)
-}
-
-ewgroup_core <- function(B, Sigma, sigma2, gamma, return_jacobian = TRUE,
-                         return_weights = TRUE) {
-  # The C++ routine is much faster for larger inputs. `Rcpp` connects R to C++;
-  # the generated wrapper is named `ewgroup_core_cpp`. If the package was loaded
-  # in a way that did not compile C++, fall back to the pure R implementation
-  # below so the estimator is still usable.
-  if (exists("ewgroup_core_cpp", mode = "function")) {
-    return(ewgroup_core_cpp(
-      B = B,
-      Sigma_hat = covariance_list_to_array(Sigma),
-      sigma2 = sigma2,
-      gamma = gamma,
-      return_jacobian = return_jacobian,
-      return_weights = return_weights
-    ))
-  }
-
-  # Pure R fallback. It is easier to read and useful during development, but it
-  # is slower than the compiled C++ routine.
-  ewgroup_core_r(B = B, Sigma = Sigma, sigma2 = sigma2, gamma = gamma,
-                 return_jacobian = return_jacobian, return_weights = return_weights)
-}
-
-ewgroup_core_r <- function(B, Sigma, sigma2, gamma, return_jacobian = TRUE,
-                           return_weights = TRUE) {
-  ewgroup_core_stream(B, Sigma, sigma2, gamma, return_jacobian, return_weights,
-                     diagonal = covariance_list_is_diagonal(Sigma))
-}
-
-ewgroup_core_diagonal <- function(B, Sigma, sigma2, gamma,
-                                  return_jacobian = TRUE, return_weights = TRUE) {
-  ewgroup_core_stream(B, Sigma, sigma2, gamma, return_jacobian, return_weights,
-                     diagonal = TRUE)
-}
-
-ewgroup_core_stream <- function(B, Sigma, sigma2, gamma, return_jacobian,
-                               return_weights, diagonal) {
-  J <- nrow(B)
-  d <- ncol(B)
-  I <- diag(d)
-  scaled_sigma <- lapply(Sigma, function(x) gamma * x)
-  if (diagonal) {
-    Sdiag <- matrix(unlist(lapply(Sigma, diag)), nrow = J, byrow = TRUE)
-    Cdiag <- gamma * Sdiag
-    Omega_diag <- gamma / (1 - Cdiag)
-    check_numerical_finite(Omega_diag)
-  } else {
-    Omega <- lapply(scaled_sigma, function(x) gamma * spd_inverse(I - x))
-    for (x in Omega) check_numerical_finite(x)
-  }
-  # Keep one row of pairwise weights and scores, regardless of diagnostics.
-  # Only explicitly requested weights require a J by J matrix.
-  if (return_weights && as.double(J) * J > 2^52) {
-    stop("Requested weights matrix is too large.", call. = FALSE)
-  }
-  weights <- if (return_weights) matrix(0, J, J) else NULL
-  adjustment <- tilde <- matrix(0, J, d)
-  jacobian <- vector("list", if (return_jacobian) J else 0L)
-  trace_terms <- derivative_trace <- numeric(J)
-  for (j in seq_len(J)) {
-    delta <- sweep(B, 2L, B[j, ], "-")
-    check_numerical_finite(delta)
-    if (diagonal) {
-      scores <- Omega_diag * delta / sigma2
-    } else {
-      scores <- matrix(0, J, d)
-      for (k in seq_len(J)) scores[k, ] <- Omega[[k]] %*% delta[k, ] / sigma2
+resolve_gamma <- function(gamma, gamma_grid, d, max_lambda) {
+  if (is.null(gamma)) gamma <- "rule"  # NULL meant the rule of thumb before 0.3.0
+  grid_only_for_sure <- function() {
+    if (!is.null(gamma_grid)) {
+      stop('gamma_grid may be combined only with gamma = "sure" or "sure_min".',
+           call. = FALSE)
     }
-    check_numerical_finite(scores)
-    log_weights <- -0.5 * rowSums(delta * scores)
-    check_numerical_finite(log_weights)
-    w <- exp(log_weights - max(log_weights))
-    w <- w / sum(w)
-    if (return_weights) weights[j, ] <- w
-    N <- as.numeric(crossprod(w, delta))
-    if (diagonal) {
-      Hdiag <- 1 / (1 - as.numeric(crossprod(w, Cdiag)))
-      s <- Hdiag * N
-      sigma_s <- sweep(Cdiag, 2L, s, "*")
-    } else {
-      H <- spd_inverse(I - weighted_matrix_sum(w, scaled_sigma))
-      s <- as.numeric(H %*% N)
-      sigma_s <- matrix(0, J, d)
-      for (k in seq_len(J)) sigma_s[k, ] <- scaled_sigma[[k]] %*% s
+  }
+  if (is.character(gamma)) {
+    bad_gamma <- 'gamma must be "sure", "sure_min", "rule", or a positive number.'
+    if (length(gamma) != 1L || is.na(gamma)) stop(bad_gamma, call. = FALSE)
+    gamma <- tolower(gamma)
+    if (!gamma %in% c("sure", "sure_min", "rule")) stop(bad_gamma, call. = FALSE)
+    if (gamma == "rule") {
+      grid_only_for_sure()
+      return(list(method = "rule", gamma = default_gamma(d, max_lambda, 0.2)))
     }
-    check_numerical_finite(s)
-    adjustment[j, ] <- s
-    tilde[j, ] <- B[j, ] + s
-    check_numerical_finite(tilde[j, ])
-    score_bar <- as.numeric(crossprod(w, scores))
-    dw <- w * sweep(scores, 2L, score_bar, "-")
-    U <- crossprod(delta + sigma_s, dw) - (1 - w[j]) * I
-    U <- if (diagonal) Hdiag * U else H %*% U
-    check_numerical_finite(U)
-    trace_terms[j] <- sum(Sigma[[j]] * t(U))
-    derivative_trace[j] <- sum(diag(Sigma[[j]])) + trace_terms[j]
-    if (return_jacobian) jacobian[[j]] <- I + U
+    if (!is.finite(max_lambda) || max_lambda <= 0) {
+      if (is.null(gamma_grid)) {
+        stop("All covariances are zero, so gamma cannot be chosen from them; ",
+             "supply a numeric gamma or gamma_grid.", call. = FALSE)
+      }
+    }
+    if (is.null(gamma_grid)) {
+      grid <- default_c_grid() / max_lambda
+      if (any(!is.finite(grid))) {
+        stop("The default gamma_grid is not representable; rescale beta_hat ",
+             "and its covariance.", call. = FALSE)
+      }
+    } else {
+      grid <- gamma_grid
+    }
+    if (!is.numeric(grid) || length(grid) < 1L || any(!is.finite(grid)) ||
+        any(grid <= 0)) {
+      stop("gamma_grid must contain positive, finite numbers.", call. = FALSE)
+    }
+    grid <- sort(unique(as.numeric(grid)))
+    if (any(grid * max_lambda >= 1)) {
+      stop("Every value in gamma_grid must satisfy ",
+           "gamma * max_j lambda_max(Sigma_hat[[j]]) < 1 ",
+           "(here every value must be below ", bound_text(1 / max_lambda), ").",
+           call. = FALSE)
+    }
+    return(list(method = gamma, grid = grid))
   }
-  mix <- sure_mixing(adjustment, trace_terms, sigma2)
-  c(list(tilde = tilde, adjustment = adjustment), mix,
-    list(weights = weights, jacobian = jacobian, derivative_trace = derivative_trace))
+  check_positive_scalar(gamma, "gamma")
+  grid_only_for_sure()
+  if (gamma * max_lambda >= 1) {
+    stop("gamma must satisfy gamma * max_j lambda_max(Sigma_hat[[j]]) < 1 ",
+         "(here gamma must be below ", bound_text(1 / max_lambda), ").",
+         call. = FALSE)
+  }
+  list(method = "fixed", gamma = as.numeric(gamma))
 }
 
-check_numerical_finite <- function(x) {
-  if (any(!is.finite(x))) {
-    stop("Nonfinite numerical result; rescale beta_hat and its covariance.", call. = FALSE)
+resolve_threads <- function(threads, J) {
+  if (is.null(threads)) {
+    threads <- getOption("ewgroup.threads")
+    if (is.null(threads)) {
+      if (J < 1000L) return(1L)
+      cores <- parallel::detectCores(logical = TRUE)
+      threads <- if (is.na(cores)) 1L else max(1L, cores %/% 2L)
+    }
   }
-  invisible(NULL)
+  if (!is.numeric(threads) || length(threads) != 1L || is.na(threads) ||
+      threads < 1 || threads != round(threads)) {
+    stop("threads must be a positive whole number.", call. = FALSE)
+  }
+  as.integer(min(threads, 1024L))
 }
 
-sure_mixing <- function(adjustment, trace_terms, sigma2) {
-  scale <- max(abs(adjustment))
-  trace_sum <- sum(trace_terms)
-  check_numerical_finite(c(scale, trace_sum))
-  norm_sum <- if (scale == 0) 0 else sum((adjustment / scale)^2)
-  sure_A <- if (scale == 0) 0 else exp(2 * log(scale) + log(norm_sum))
-  sure_D <- sigma2 * trace_sum
-  check_numerical_finite(c(sure_A, sure_D))
-  # Logarithms preserve the mixing ratio when squaring very small movements
-  # underflows. Exactly zero displacement is the only zero-norm special case.
-  alpha_unconstrained <- if (scale == 0 || trace_sum == 0) 0 else {
-    -sign(trace_sum) * exp(log(sigma2) + log(abs(trace_sum)) -
-                           2 * log(scale) - log(norm_sum))
+check_flag <- function(x, name) {
+  if (!is.logical(x) || length(x) != 1L || is.na(x)) {
+    stop(name, " must be TRUE or FALSE.", call. = FALSE)
   }
-  list(alpha = min(1, max(0, alpha_unconstrained)),
-       alpha_unconstrained = alpha_unconstrained, sure_A = sure_A, sure_D = sure_D)
+}
+
+check_positive_scalar <- function(x, name) {
+  if (!is.numeric(x) || length(x) != 1L || !is.finite(x) || x <= 0) {
+    stop(name, " must be a positive number.", call. = FALSE)
+  }
+}
+
+# The bound b = 1 / max_lambda for error messages, rounded down to 4
+# significant digits so that every value below the printed number is allowed.
+bound_text <- function(b) {
+  s <- signif(b, 4)
+  if (s > b) s <- signif(s - 10^(floor(log10(b)) - 3), 4)
+  format(s, digits = 4)
 }
 
 as_beta_matrix <- function(beta_hat) {
-  # Accept a plain numeric vector for scalar estimates. R vectors do not have
-  # rows and columns, so convert them to a one-column matrix for the core code.
+  if (is.data.frame(beta_hat)) {
+    stop("beta_hat must be a numeric vector or matrix, not a data frame; ",
+         "use as.matrix() or pass a column.", call. = FALSE)
+  }
+  beta_hat <- drop_1d_array(beta_hat)
   if (is.numeric(beta_hat) && is.null(dim(beta_hat))) {
     if (length(beta_hat) < 1L) {
       stop("beta_hat must contain at least one estimate.", call. = FALSE)
     }
-    if (any(!is.finite(beta_hat))) {
-      stop("beta_hat must contain only finite values.", call. = FALSE)
+    bad <- !is.finite(beta_hat)
+    if (any(bad)) {
+      stop("beta_hat must contain only finite values (no NA, NaN or Inf); see ",
+           which_cells(bad, names(beta_hat)), ".", call. = FALSE)
     }
     B <- matrix(as.numeric(beta_hat), ncol = 1L)
-    if (!is.null(names(beta_hat))) {
-      rownames(B) <- names(beta_hat)
-    }
-    return(list(
-      matrix = B,
-      vector_input = TRUE,
-      names = names(beta_hat),
-      dimnames = NULL
-    ))
+    rownames(B) <- names(beta_hat)
+    return(list(matrix = B, vector_input = TRUE, names = names(beta_hat),
+                dimnames = NULL))
   }
-
-  # Accept a numeric matrix for vector-valued estimates. Each row is one cell;
-  # each column is one coefficient for that cell.
   if (is.matrix(beta_hat) && is.numeric(beta_hat)) {
-    if (any(!is.finite(beta_hat))) {
-      stop("beta_hat must contain only finite values.", call. = FALSE)
-    }
     if (nrow(beta_hat) < 1L || ncol(beta_hat) < 1L) {
       stop("beta_hat must have at least one row and one column.", call. = FALSE)
     }
-    return(list(
-      matrix = beta_hat,
-      vector_input = FALSE,
-      names = NULL,
-      dimnames = dimnames(beta_hat)
-    ))
+    bad <- rowSums(!is.finite(beta_hat)) > 0
+    if (any(bad)) {
+      stop("beta_hat must contain only finite values (no NA, NaN or Inf); see ",
+           which_cells(bad, rownames(beta_hat)), ".", call. = FALSE)
+    }
+    storage.mode(beta_hat) <- "double"
+    return(list(matrix = beta_hat, vector_input = FALSE, names = NULL,
+                dimnames = dimnames(beta_hat)))
   }
-
-  # Anything else, such as a data frame or character vector, is rejected because
-  # the estimator needs numeric cell estimates.
   stop("beta_hat must be a numeric vector or numeric matrix.", call. = FALSE)
 }
 
 restore_beta_shape <- function(x, beta) {
-  # If the user supplied a vector, return a vector with the original names.
   if (beta$vector_input) {
     out <- as.numeric(x[, 1L])
     names(out) <- beta$names
     return(out)
   }
-
-  # If the user supplied a matrix, keep the original row and column labels.
   dimnames(x) <- beta$dimnames
   x
 }
 
-normalize_covariances <- function(Sigma_hat, J = NULL, d = NULL,
+# Treat a one-dimensional array (for example the result of tapply()) as a
+# named vector.
+drop_1d_array <- function(x) {
+  if (is.numeric(x) && length(dim(x)) == 1L) {
+    x <- stats::setNames(as.vector(x), dimnames(x)[[1L]])
+  }
+  x
+}
+
+# Names attached to covariance input, one per cell, or NULL.
+covariance_names <- function(Sigma_hat) {
+  if (is.data.frame(Sigma_hat)) {
+    # Only character row names count as cell names. Integer row names are
+    # either automatic or left over from sorting or subsetting the rows.
+    rn <- .row_names_info(Sigma_hat, 0L)
+    return(if (is.character(rn)) rn else NULL)
+  }
+  if (is.list(Sigma_hat) || is.null(dim(Sigma_hat))) return(names(Sigma_hat))
+  if (length(dim(Sigma_hat)) == 3L) return(dimnames(Sigma_hat)[[3L]])
+  if (length(dim(Sigma_hat)) == 1L) return(dimnames(Sigma_hat)[[1L]])
+  rownames(Sigma_hat)
+}
+
+# Stop if the estimates and their covariances are both named but the names
+# differ: the cells are matched by position, so this is almost surely a mistake.
+check_names_match <- function(cells, cov_names, what) {
+  if (is.null(cells) || is.null(cov_names)) return(invisible())
+  if (!identical(as.character(cells), as.character(cov_names))) {
+    stop("The names of ", what, " do not match the names of beta_hat. Cells ",
+         "are matched by position, so put both in the same order.", call. = FALSE)
+  }
+  invisible()
+}
+
+# "cell b" or "cells b, f, g" for the cells flagged in `bad`, by name if there
+# are names and by position otherwise. At most five cells are listed.
+which_cells <- function(bad, labels = NULL) {
+  index <- which(bad)
+  shown <- if (is.null(labels)) index else labels[index]
+  text <- paste(shown[seq_len(min(5L, length(shown)))], collapse = ", ")
+  if (length(shown) > 5L) text <- paste0(text, ", ...")
+  paste(if (length(index) == 1L) "cell" else "cells", text)
+}
+
+# Convert covariance input to a list of checked d x d matrices, and record
+# each matrix's largest eigenvalue. `labels` names the cells in error
+# messages when the covariance input itself has no names.
+normalize_covariances <- function(Sigma_hat, J = NULL, d = NULL, labels = NULL,
                                   tol = sqrt(.Machine$double.eps)) {
-  # Scalar estimates can use a simple vector of covariance estimates. Each
-  # number becomes a one-by-one covariance matrix.
+  labels <- covariance_names(Sigma_hat) %||% labels
+  if (is.data.frame(Sigma_hat)) Sigma_hat <- as.matrix(Sigma_hat)
+  Sigma_hat <- drop_1d_array(Sigma_hat)
+  if (is.matrix(Sigma_hat) && is.numeric(Sigma_hat) && ncol(Sigma_hat) == 1L &&
+      (is.null(d) || d == 1L)) {
+    Sigma_hat <- as.numeric(Sigma_hat)
+  }
   if (is.numeric(Sigma_hat) && is.null(dim(Sigma_hat))) {
     if (length(Sigma_hat) < 1L) {
       stop("Sigma_hat must contain at least one covariance estimate.", call. = FALSE)
     }
     if (!is.null(d) && d != 1L) {
-      stop(
-        "Sigma_hat must be a list or d x d x J array for vector beta_hat.",
-        call. = FALSE
-      )
+      stop("With several coefficients per cell, Sigma_hat must be a list of ",
+           "matrices or a d x d x J array.", call. = FALSE)
     }
     if (!is.null(J) && length(Sigma_hat) != J) {
-      stop("Sigma_hat must have the same length as beta_hat.", call. = FALSE)
+      stop("Sigma_hat must have one variance per estimate (", J, "), not ",
+           length(Sigma_hat), ".", call. = FALSE)
     }
-    if (any(!is.finite(Sigma_hat))) {
-      stop("Sigma_hat must contain only finite values.", call. = FALSE)
+    bad <- !is.finite(Sigma_hat)
+    if (any(bad)) {
+      stop("Sigma_hat must contain only finite values (no NA, NaN or Inf); see ",
+           which_cells(bad, labels), ".", call. = FALSE)
     }
-    if (any(Sigma_hat < 0)) {
-      stop("Sigma_hat must be positive semidefinite.", call. = FALSE)
+    bad <- Sigma_hat < 0
+    if (any(bad)) {
+      stop("Variances in Sigma_hat must be nonnegative; see ",
+           which_cells(bad, labels), ".", call. = FALSE)
     }
-    values <- pmax(as.numeric(Sigma_hat), 0)
+    values <- as.numeric(Sigma_hat)
     return(list(
-      matrices = lapply(values, function(x) matrix(x, nrow = 1L, ncol = 1L)),
+      matrices = lapply(values, function(x) matrix(x, 1L, 1L)),
       lambda_max = values
     ))
   }
 
-  # Vector estimates may pass a list, where each list entry is one covariance
-  # matrix for one cell. Check every matrix and collect the largest eigenvalue
-  # from each one.
   if (is.list(Sigma_hat)) {
     if (length(Sigma_hat) < 1L) {
       stop("Sigma_hat must contain at least one covariance matrix.", call. = FALSE)
     }
     if (!is.null(J) && length(Sigma_hat) != J) {
-      stop("Sigma_hat must have one covariance matrix per row of beta_hat.", call. = FALSE)
+      stop("Sigma_hat must have one covariance matrix per row of beta_hat (",
+           J, "), not ", length(Sigma_hat), ".", call. = FALSE)
     }
     matrices <- vector("list", length(Sigma_hat))
     lambda_max <- numeric(length(Sigma_hat))
     for (j in seq_along(Sigma_hat)) {
-      checked <- check_covariance_matrix(Sigma_hat[[j]], d = d, tol = tol)
+      checked <- check_covariance_matrix(Sigma_hat[[j]], d = d, tol = tol,
+                                         cell = if (is.null(labels)) j else labels[j])
       if (is.null(d)) d <- nrow(checked$matrix)
       matrices[[j]] <- checked$matrix
       lambda_max[j] <- checked$lambda_max
@@ -511,30 +619,29 @@ normalize_covariances <- function(Sigma_hat, J = NULL, d = NULL,
     return(list(matrices = matrices, lambda_max = lambda_max))
   }
 
-  # A 3D array is another compact way to provide the same information: the first
-  # two dimensions are the covariance matrix, and the third dimension indexes
-  # the cell.
   dims <- dim(Sigma_hat)
   if (is.numeric(Sigma_hat) && length(dims) == 3L) {
     if (any(dims < 1L)) {
-      stop("Sigma_hat arrays must have nonempty covariance dimensions and cells.", call. = FALSE)
+      stop("Sigma_hat arrays must have nonempty covariance dimensions and cells.",
+           call. = FALSE)
     }
     if (dims[1L] != dims[2L]) {
       stop("Sigma_hat arrays must have dimensions d x d x J.", call. = FALSE)
     }
     if (!is.null(d) && dims[1L] != d) {
-      stop("Sigma_hat covariance dimension must match ncol(beta_hat).", call. = FALSE)
+      stop("Sigma_hat matrices are ", dims[1L], " x ", dims[2L],
+           " but beta_hat has ", d, " columns.", call. = FALSE)
     }
     if (!is.null(J) && dims[3L] != J) {
-      stop("Sigma_hat must have one covariance matrix per row of beta_hat.", call. = FALSE)
+      stop("Sigma_hat must have one covariance matrix per row of beta_hat (",
+           J, "), not ", dims[3L], ".", call. = FALSE)
     }
     matrices <- vector("list", dims[3L])
     lambda_max <- numeric(dims[3L])
     for (j in seq_len(dims[3L])) {
       checked <- check_covariance_matrix(
         matrix(Sigma_hat[, , j], nrow = dims[1L], ncol = dims[2L]),
-        d = d,
-        tol = tol
+        d = d, tol = tol, cell = if (is.null(labels)) j else labels[j]
       )
       if (is.null(d)) d <- nrow(checked$matrix)
       matrices[[j]] <- checked$matrix
@@ -543,121 +650,72 @@ normalize_covariances <- function(Sigma_hat, J = NULL, d = NULL,
     return(list(matrices = matrices, lambda_max = lambda_max))
   }
 
-  # At this point none of the accepted input forms matched.
-  stop(
-    "Sigma_hat must be a numeric vector, a list of matrices, or a d x d x J array.",
-    call. = FALSE
-  )
+  if (is.matrix(Sigma_hat) && is.numeric(Sigma_hat) && !is.null(d) && d > 1L &&
+      ncol(Sigma_hat) == d && (is.null(J) || nrow(Sigma_hat) == J)) {
+    stop("With several coefficients per cell, Sigma_hat must be a list of ",
+         "d x d matrices or a d x d x J array. For a J x d matrix V of ",
+         "variances (uncorrelated coefficients), use ",
+         "lapply(seq_len(nrow(V)), function(j) diag(V[j, ])).", call. = FALSE)
+  }
+  stop("Sigma_hat must be a numeric vector, a list of matrices, or a ",
+       "d x d x J array.", call. = FALSE)
 }
 
-check_covariance_matrix <- function(x, d = NULL, tol = sqrt(.Machine$double.eps)) {
-  # A covariance matrix must be a numeric square table. Square means it has the
-  # same number of rows and columns.
+check_covariance_matrix <- function(x, d = NULL, tol = sqrt(.Machine$double.eps),
+                                    cell = NULL) {
+  where <- if (is.null(cell)) "" else paste0(" (cell ", cell, ")")
+  if (is.numeric(x) && is.null(dim(x)) && length(x) == 1L) x <- matrix(x, 1L, 1L)
   if (!is.matrix(x) || !is.numeric(x)) {
-    stop("Each covariance estimate must be a numeric matrix.", call. = FALSE)
+    stop("Each covariance estimate must be a numeric matrix", where, ".", call. = FALSE)
   }
-  if (nrow(x) < 1L || ncol(x) < 1L) {
-    stop("Each covariance estimate must be nonempty.", call. = FALSE)
-  }
-  if (nrow(x) != ncol(x)) {
-    stop("Each covariance estimate must be square.", call. = FALSE)
+  if (nrow(x) < 1L || nrow(x) != ncol(x)) {
+    stop("Each covariance estimate must be a nonempty square matrix", where, ".",
+         call. = FALSE)
   }
   if (!is.null(d) && nrow(x) != d) {
-    stop("Covariance dimensions must agree and match ncol(beta_hat) when supplied.", call. = FALSE)
+    stop("Covariance matrices must all be ", d, " x ", d,
+         " to match beta_hat", where, ".", call. = FALSE)
   }
   if (any(!is.finite(x))) {
-    stop("Sigma_hat must contain only finite values.", call. = FALSE)
+    stop("Sigma_hat must contain only finite values", where, ".", call. = FALSE)
   }
-
-  # Covariance matrices should be symmetric, meaning entry (row, column) equals
-  # entry (column, row). The tolerance allows tiny roundoff differences.
+  storage.mode(x) <- "double"
   scale <- max(abs(x))
   if (scale == 0) return(list(matrix = x, lambda_max = 0))
+  # Symmetry and positive semidefiniteness are judged relative to the
+  # matrix's own scale, so the checks do not depend on units.
   normalized <- x / scale
   if (max(abs(normalized - t(normalized))) > tol) {
-    stop("Each covariance estimate must be symmetric.", call. = FALSE)
+    stop("Each covariance matrix must be symmetric", where, ".", call. = FALSE)
   }
-
-  # Average the matrix with its transpose to remove harmless roundoff asymmetry,
-  # then use `eigen()` to check that the matrix is positive semidefinite. Here
-  # `eigen()` breaks the matrix into direction sizes; negative direction sizes
-  # would mean an invalid covariance matrix.
-  normalized <- symmetrize_matrix(normalized)
-  if (all(normalized[row(x) != col(x)] == 0) && any(diag(x) < 0)) {
-    stop("Each covariance estimate must be positive semidefinite.", call. = FALSE)
+  normalized <- 0.5 * (normalized + t(normalized))
+  off_diagonal <- row(x) != col(x)
+  if (all(normalized[off_diagonal] == 0)) {
+    if (any(diag(normalized) < 0)) {
+      stop("Each covariance matrix must be positive semidefinite", where, ".",
+           call. = FALSE)
+    }
+    return(list(matrix = normalized * scale, lambda_max = max(diag(normalized)) * scale))
   }
-  eig <- eigen(normalized, symmetric = TRUE)
+  eig <- eigen(normalized, symmetric = TRUE, only.values = TRUE)
   if (min(eig$values) < -tol) {
-    stop("Each covariance estimate must be positive semidefinite.", call. = FALSE)
+    stop("Each covariance matrix must be positive semidefinite", where, ".",
+         call. = FALSE)
   }
-  # Roundoff-size negative eigenvalues are projected to zero consistently with
-  # the Stata implementation. Never silently discard a genuine off-diagonal.
+  # Eigenvalues that are negative only by rounding error are set to zero.
   if (any(eig$values < 0)) {
+    eig <- eigen(normalized, symmetric = TRUE)
     normalized <- tcrossprod(sweep(eig$vectors, 2L, sqrt(pmax(eig$values, 0)), "*"))
   }
-  x <- normalized * scale
   lambda_max <- max(eig$values) * scale
   if (!is.finite(lambda_max)) {
-    stop("Covariance eigenvalue is not representable; rescale Sigma_hat.", call. = FALSE)
+    stop("Covariance eigenvalue is not representable; rescale Sigma_hat", where, ".",
+         call. = FALSE)
   }
-  list(matrix = x, lambda_max = lambda_max)
-}
-
-weighted_matrix_sum <- function(weights, matrices) {
-  # Add matrices together after multiplying each one by its weight. This is the
-  # matrix version of a weighted average.
-  out <- matrices[[1L]] * weights[1L]
-  if (length(matrices) > 1L) {
-    for (j in 2L:length(matrices)) {
-      out <- out + weights[j] * matrices[[j]]
-    }
-  }
-  out
+  list(matrix = normalized * scale, lambda_max = lambda_max)
 }
 
 covariance_list_to_array <- function(Sigma) {
-  # The C++ routine receives covariance matrices as one 3D array. This helper
-  # stacks the R list of matrices into that shape.
   d <- nrow(Sigma[[1L]])
-  J <- length(Sigma)
-  out <- array(0, dim = c(d, d, J))
-  for (j in seq_len(J)) {
-    out[, , j] <- Sigma[[j]]
-  }
-  out
-}
-
-symmetrize_matrix <- function(x) {
-  # Replace a matrix by the average of itself and its transpose. This keeps the
-  # intended symmetric covariance matrix even if floating point arithmetic made
-  # two mirrored entries differ by a tiny amount.
-  0.5 * x + 0.5 * t(x)
-}
-
-covariance_list_is_diagonal <- function(Sigma) {
-  # Check whether all off-diagonal entries are exactly zero. If so, the
-  # estimator can use the faster diagonal calculation above.
-  d <- nrow(Sigma[[1L]])
-  if (d == 1L) {
-    return(TRUE)
-  }
-  off_diagonal <- row(Sigma[[1L]]) != col(Sigma[[1L]])
-  for (j in seq_along(Sigma)) {
-    if (any(Sigma[[j]][off_diagonal] != 0)) {
-      return(FALSE)
-    }
-  }
-  TRUE
-}
-
-spd_inverse <- function(x) {
-  # Invert a symmetric positive definite matrix. `chol()` finds a stable square
-  # root-like factor of the matrix, and `chol2inv()` uses that factor to compute
-  # the inverse more reliably than a direct inverse call.
-  chol2inv(chol(symmetrize_matrix(x)))
-}
-
-is_scalar_logical <- function(x) {
-  # TRUE only for a single non-missing TRUE/FALSE value.
-  is.logical(x) && length(x) == 1L && !is.na(x)
+  array(unlist(Sigma, use.names = FALSE), dim = c(d, d, length(Sigma)))
 }

@@ -1,0 +1,4 @@
+^simulations$
+^\.gitignore$
+^.*\.Rproj$
+^\.Rproj\.user$

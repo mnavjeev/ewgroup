@@ -2,74 +2,229 @@
 % Please edit documentation in R/ewgroup.R
 \name{ewgroup}
 \alias{ewgroup}
-\alias{coef.ewgroup_fit}
-\alias{fitted.ewgroup_fit}
-\alias{print.ewgroup_fit}
-\title{Exponentially Weighted Grouped-Heterogeneity Estimator}
+\title{Adaptive grouped-heterogeneity estimator}
 \usage{
 ewgroup(
   beta_hat,
   Sigma_hat,
-  sigma2,
-  gamma = NULL,
+  sigma2 = 1,
+  gamma = "sure",
   return_weights = FALSE,
-  return_derivative = FALSE
+  return_derivative = FALSE,
+  se = NULL,
+  gamma_grid = NULL,
+  threads = NULL
 )
 }
 \arguments{
-\item{beta_hat}{A numeric vector of length \code{J} for scalar effects or a
-numeric \verb{J x d} matrix for vector-valued coefficients.}
+\item{beta_hat}{Cell-level estimates: a numeric vector with one entry per
+cell, or a matrix with one row per cell and one column per coefficient.}
 
-\item{Sigma_hat}{Scaled covariance estimates. For scalar effects, provide a
-numeric vector of length \code{J}. For vector coefficients, provide either a
-length-\code{J} list of \verb{d x d} matrices or a \verb{d x d x J} array.}
+\item{Sigma_hat}{Covariance of the estimates, up to the scale \code{sigma2} (see
+Details). For a vector \code{beta_hat}, a numeric vector of variances divided
+by \code{sigma2} (with the default \code{sigma2 = 1}, simply the squared standard
+errors; to pass standard errors, use \verb{se =}). For a
+matrix \code{beta_hat} with \code{d} columns, a list of \verb{d x d} matrices or a
+\verb{d x d x J} array, one matrix per cell. Leave it out if you supply \code{se}.}
 
-\item{sigma2}{Positive scalar scale parameter. The covariance of
-\code{beta_hat[j, ]} is interpreted as \code{sigma2 * Sigma_hat[[j]]}.}
+\item{sigma2}{Scale of the covariance: the covariance of cell \code{j}'s estimate
+is \code{sigma2 * Sigma_hat[[j]]}. Keep the default of 1 when \code{Sigma_hat}
+holds ordinary variances or covariance matrices. Changing \code{sigma2} while
+keeping \code{Sigma_hat} changes the covariance and so the results; how a
+given covariance is split between the two matters only if \code{gamma} is a
+number or \code{gamma_grid} is supplied.}
 
-\item{gamma}{Positive scalar tuning parameter. If \code{NULL}, the default is
-\verb{0.2 / (d * max_j lambda_max(Sigma_hat[[j]]))}, where \code{d} is the
-coefficient dimension.}
+\item{gamma}{Tuning parameter controlling how local the pooling is. One of
+\itemize{
+\item \code{"sure"} (the default): choose it from \code{gamma_grid} using Stein's
+unbiased risk estimate (SURE) and the one-standard-error rule (see
+Details);
+\item \code{"sure_min"}: the value in \code{gamma_grid} with the smallest SURE;
+\item \code{"rule"}: the rule of thumb \verb{0.2 / (d * max_j lambda_max(Sigma_hat[[j]]))}
+from the paper;
+\item a positive number, used as is. It must satisfy
+\verb{gamma * max_j lambda_max(Sigma_hat[[j]]) < 1}.
+}}
 
-\item{return_weights}{Logical; if \code{TRUE}, include the full \verb{J x J} matrix of
-exponential weights in the returned object.}
+\item{return_weights}{If \code{TRUE}, return the \verb{J x J} matrix of pooling
+weights. It needs about \code{8 * J^2} bytes.}
 
-\item{return_derivative}{Logical; if \code{TRUE}, include the cell-level derivative
-object in the returned object and diagnostics. The default \code{FALSE} skips
-materializing full Jacobian matrices when only the final estimate and SURE
-diagnostics are needed.}
+\item{return_derivative}{If \code{TRUE}, return the derivative of each cell's
+pooled estimate with respect to its own original estimate.}
+
+\item{se}{Standard errors of a vector \code{beta_hat}, as an alternative to
+\code{Sigma_hat}. They are the full standard errors whatever \code{sigma2} is
+(\code{Sigma_hat = se^2 / sigma2}), as with the \code{se()} and \code{variance()}
+options of the Stata version.}
+
+\item{gamma_grid}{Candidate values of \code{gamma} for \code{"sure"} and
+\code{"sure_min"}. Each must be below \code{1 / L}, where
+\verb{L = max_j lambda_max(Sigma_hat[[j]])}; the values are sorted and
+duplicates dropped. The default is 20 values, evenly spaced on the log
+scale, from \code{0.005 / L} to \code{0.9 / L}. It cannot be combined with
+\code{gamma = "rule"} or a number.}
+
+\item{threads}{Number of threads. The default uses
+\code{getOption("ewgroup.threads")} if set, otherwise half the available cores
+for problems with at least 1000 cells and one thread for smaller ones.
+Results do not depend on the number of threads.}
 }
 \value{
-An object of class \code{"ewgroup_fit"} with the final estimate \code{theta},
-the exponentially weighted estimate \code{tilde}, the SURE mixing weight
-\code{alpha}, the tuning parameter \code{gamma}, and diagnostics.
+An object of class \code{"ewgroup_fit"}, a list with components
+\describe{
+\item{theta}{Final estimates, shaped like \code{beta_hat}.}
+\item{tilde}{Pooled estimates \eqn{\tilde\beta_j}{tilde_j} before blending.}
+\item{beta_hat}{The input estimates.}
+\item{alpha}{Weight on the pooled estimates. It is 0 when the pooled
+estimates equal the originals.}
+\item{alpha_unconstrained}{The SURE minimizer before restricting it to
+\eqn{[0, 1]}.}
+\item{gamma, gamma_method}{The tuning parameter used and how it was set
+(\code{"sure"}, \code{"sure_min"}, \code{"rule"} or \code{"fixed"}).}
+\item{sigma2}{The scale parameter.}
+\item{risk_ratio}{SURE estimate of the risk of \code{theta} divided by the risk
+of \code{beta_hat}. Values below 1 mean the pooling is expected to help.}
+\item{sure_A, sure_D}{Coefficients of the SURE criterion
+\eqn{\alpha^2 A + 2\alpha D}{alpha^2 A + 2 alpha D}, up to a constant.}
+\item{sure_path}{When \code{gamma} is chosen by SURE, a data frame with one
+row per grid value: \code{gamma}, \code{alpha}, \code{risk_ratio}, and \code{se_diff}, the
+standard error of the difference between that risk ratio and the
+smallest one (used by the one-standard-error rule; \code{NA} when
+\code{gamma = "sure_min"}). Otherwise \code{NULL}.}
+\item{weights}{The \verb{J x J} weight matrix (row \code{j} holds the weights used
+for cell \code{j}), if requested.}
+\item{derivative}{If requested, the derivatives
+\eqn{\partial\tilde\beta_j/\partial\hat\beta_j}{d tilde_j / d b_j}: a vector for scalar
+estimates, otherwise a list of \verb{d x d} matrices. Either is named by
+cell if \code{beta_hat} has cell names.}
+\item{diagnostics}{A list with \code{max_lambda}, the largest eigenvalue of
+the \code{Sigma_hat} matrices (\code{gamma} must be below \code{1 / max_lambda});
+\code{lambda_max}, the largest eigenvalue for each cell; \code{naive_risk}, the
+estimated risk of \code{beta_hat}, \verb{sigma2 * sum_j tr(Sigma_hat[[j]])};
+\code{derivative_trace}, the trace of \code{Sigma_hat[[j]] \%*\% derivative[[j]]}
+for each cell, which SURE uses; and \code{jacobian}, the derivative
+matrices, if \code{return_derivative = TRUE}.}
+\item{call}{The matched call.}
+}
 }
 \description{
-Estimate grouped heterogeneity from noisy preliminary cell-specific estimates.
-The function implements the exponentially weighted estimator and SURE
-recombination described in the accompanying paper. Users provide the naive
-estimates and scaled covariance estimates; the function returns the final
-adaptive estimator.
+Pools noisy cell-level estimates toward the estimates of similar cells, and
+lets the data decide how much pooling to do. Use \code{ewgroup()} when you
+already have one estimate per cell together with its standard error or
+covariance matrix. If you have the underlying observations instead, use
+\code{\link[=ewgroup_lm]{ewgroup_lm()}}, which runs the cell-by-cell regressions for you.
 }
 \details{
-The implementation uses memory linear in the number of cells when
-\code{return_weights = FALSE}, including when derivatives are requested.
-Runtime remains quadratic in the number of cells. A full weights matrix
-requires approximately \code{8 * J^2} bytes. Both compiled and pure R
-implementations use this streaming calculation.
+Write \eqn{\hat\beta_j}{b_j} for the estimate of cell \eqn{j}, with
+covariance \eqn{\sigma^2\hat\Sigma_j}{sigma2 * Sigma_j}. The pooled
+estimate for cell \eqn{j} is a weighted average of all cells,
+\deqn{\tilde\beta_j = (I - \Gamma_j)^{-1}\Big(\sum_k \omega_{jk}\hat\beta_k
+  - \Gamma_j\hat\beta_j\Big),}{tilde_j = (I - Gamma_j)^(-1) (sum_k w_jk b_k - Gamma_j b_j),}
+with weights
+\deqn{\omega_{jk} \propto \exp\big(-(\hat\beta_j - \hat\beta_k)'\Omega_k
+  (\hat\beta_j - \hat\beta_k) / (2\sigma^2)\big),}{w_jk proportional to exp(-(b_j - b_k)' Omega_k (b_j - b_k) / (2 sigma2)),}
+scaled to sum to one over \eqn{k}, where \eqn{\Omega_k = \gamma(I -
+\gamma\hat\Sigma_k)^{-1}}{Omega_k = gamma (I - gamma Sigma_k)^(-1)} and
+\eqn{\Gamma_j = \gamma\sum_k \omega_{jk}\hat\Sigma_k}{Gamma_j = gamma
+sum_k w_jk Sigma_k}. Cells whose estimates are close get large weights.
+Because the weight on cell \eqn{k} depends on its own noise, a cell whose
+noise happens to bring its estimate close to \eqn{\hat\beta_j}{b_j} gets
+extra weight, so the weighted average is biased toward
+\eqn{\hat\beta_j}{b_j}. The \eqn{\Gamma_j}{Gamma_j} terms remove this
+bias. The final estimate is
+\deqn{\hat\theta_j = \alpha\tilde\beta_j + (1 - \alpha)\hat\beta_j,}{theta_j = alpha tilde_j + (1 - alpha) b_j,}
+where \eqn{\alpha \in [0, 1]}{0 <= alpha <= 1} minimizes Stein's unbiased
+risk estimate (SURE). If pooling is not expected to help,
+\eqn{\alpha}{alpha} is small and the estimates stay close to the originals.
+A large \eqn{\alpha}{alpha} is not by itself evidence of groups: when the
+true values are close together relative to the noise, pooling toward the
+overall mean helps even without groups, and \eqn{\alpha}{alpha} can be
+near 1.
 
-Covariance matrices must have a common nonzero dimension. Symmetry and
-positive semidefiniteness are checked relative to each matrix's largest
-absolute entry with tolerance \code{sqrt(.Machine$double.eps)}. Tolerated
-negative eigenvalues in full matrices are projected to zero; diagonal
-variances must be nonnegative. SURE uses a scaled displacement norm,
-with \code{alpha = 0} for exactly zero displacement. Nonfinite numerical
-intermediates produce a rescaling error. Diagnostics smaller than machine
-precision may underflow to zero without changing the scale-aware mixing ratio.
+The method treats the cell estimates as independent across cells and
+approximately normal, with the covariance you supply. Estimates that share
+data are correlated across cells; examples are fixed effects from one
+regression (measured against a common base category or with common
+controls) and estimates whose clustered standard errors span cells.
+Neither the pooling nor SURE accounts for such correlation.
+
+Smaller values of \code{gamma} pool more widely; as \code{gamma} goes to zero every
+cell is pulled toward the overall mean. With \code{gamma = "sure"}, SURE is
+computed at each value in \code{gamma_grid}, each time with its own best
+\code{alpha}. Among the values whose estimated risk is within one standard
+error of the minimum, the smallest (the widest pooling) is used. The
+standard error treats the cells' contributions to SURE as independent. Use
+\code{gamma = "sure_min"} for the minimizer itself.
+
+In simulations based on the paper's designs (run by the authors and not
+reported in the paper; the code is in the \code{simulations/sure_gamma} folder
+of the source repository), with 80 or more cells this choice was never
+worse on average than the cell-by-cell estimates, close to the rule of
+thumb where that rule works well, and much better where it does not, for
+example with well-separated groups and few observations per cell. With 40
+or fewer cells the choice is noisy: in designs without groups the final
+estimates were up to 5 percent worse than the cell-by-cell estimates, and
+\code{gamma = "rule"} was often better. The printed results add a note when
+there are 40 or fewer cells.
+
+The paper's theory covers a \code{gamma} fixed in advance; it does not yet
+cover a \code{gamma} chosen from the data. Use \code{gamma = "rule"} or a fixed
+number for the setting the theory covers.
+
+The reported risk ratio is itself an estimate. It is evaluated at the
+\code{alpha} that minimizes it and, when \code{gamma} is chosen by SURE, at a \code{gamma}
+chosen from the same estimates, so it tends to be optimistic. The gap is small with \code{gamma = "rule"} or a fixed number unless
+there are few cells. It is larger when \code{gamma} is chosen by SURE, often by
+a lot when there are few cells. Because SURE is noisy, the ratio can even be
+negative.
+
+The package does not compute standard errors for the final estimates.
+The standard errors of the original estimates do not apply to them.
+
+Only the product \code{sigma2 * Sigma_hat} matters unless \code{gamma} is a number
+or \code{gamma_grid} is supplied, so for estimates with standard errors
+\code{ewgroup(beta_hat, se = se)} is all you need.
+
+With several coefficients per cell, the distance between two cells adds up
+the differences in all coefficients, so the results depend on the units of
+the coefficients: rescaling one of them (for example, by measuring a
+regressor in different units) changes every final estimate, \code{alpha} and
+the risk ratio. Put the coefficients on comparable scales, for example
+by dividing each regressor by its standard deviation, before pooling.
+
+The calculation compares every pair of cells, so time grows with \code{J^2}
+(and with the number of grid points when \code{gamma = "sure"}). Memory grows
+only linearly in \code{J} unless \code{return_weights = TRUE}.
 }
 \examples{
-beta_hat <- c(-1.2, -1.0, 0.4, 0.35, 1.1)
-Sigma_hat <- c(1.1, 0.9, 1.0, 1.2, 0.95)
-fit <- ewgroup(beta_hat, Sigma_hat, sigma2 = 0.05)
-coef(fit)
+# Sixty noisy estimates that fall into three groups
+set.seed(3)
+truth <- rep(c(-1, 0, 1), each = 20)
+se <- runif(60, 0.2, 0.4)
+estimate <- truth + rnorm(60, sd = se)
+
+fit <- ewgroup(estimate, se = se)
+fit
+head(cbind(estimate, final = coef(fit), truth))
+
+# Mean squared error of the original and final estimates
+c(original = mean((estimate - truth)^2),
+  final = mean((coef(fit) - truth)^2))
+
+# The same with a fixed tuning parameter
+ewgroup(estimate, se = se, gamma = "rule")
+
+# Two coefficients per cell, each with a 2 x 2 covariance matrix
+B <- cbind(b1 = truth, b2 = -truth) + matrix(rnorm(120, sd = 0.3), 60)
+V <- replicate(60, diag(0.09, 2), simplify = FALSE)
+head(coef(ewgroup(B, V)))
+}
+\references{
+Chetverikov, D., Navjeevan, M. and Voronin, A. (2026). An
+Adaptive Grouped-Heterogeneity Estimator for Cross-Sectional Data.
+Working paper.
+}
+\seealso{
+\code{\link[=ewgroup_lm]{ewgroup_lm()}} for raw data; \code{\link[=coef.ewgroup_fit]{coef.ewgroup_fit()}} and
+\code{\link[=summary.ewgroup_fit]{summary.ewgroup_fit()}} for results.
 }

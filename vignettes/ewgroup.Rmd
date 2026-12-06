@@ -1,0 +1,245 @@
+---
+title: "Getting started with ewgroup"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Getting started with ewgroup}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+```
+
+Suppose you have estimated the same quantity separately in many cells (the
+value-added of each teacher, the return to schooling in each state, the mean
+outcome for each value of a discrete covariate). Each estimate is noisy. If
+you suspect that many cells share the same underlying value but you do not
+know which ones, you can do better than the cell-by-cell estimates by pooling
+each cell with the cells that look like it.
+
+That is what `ewgroup` does. For each cell it takes a weighted average of all
+cells, with weights that fall off quickly as estimates get further apart,
+and corrects the bias toward the cell's own estimate that this weighting
+creates. It then blends the pooled estimates with the original ones, using
+Stein's unbiased risk estimate (SURE) to decide how much to trust the
+pooling. When pooling is not expected to help, the blend stays close to the
+original estimates.
+
+```{r}
+library(ewgroup)
+```
+
+## Estimates with standard errors
+
+Here are 60 cells whose true values come in three groups. Each cell's
+estimate has its own standard error.
+
+```{r}
+set.seed(42)
+J <- 60
+truth <- rep(c(-1, 0, 1), length.out = J)
+se <- runif(J, 0.3, 0.6)
+estimate <- truth + rnorm(J, sd = se)
+```
+
+The method treats the cell estimates as independent across cells and
+approximately normal, with the covariance you supply. Estimates that share
+data are correlated across cells; examples are fixed effects from one
+regression (measured against a common base category or with common
+controls) and estimates whose clustered standard errors span cells. Neither
+the pooling nor SURE accounts for such correlation.
+
+```{r}
+fit <- ewgroup(estimate, se = se)
+fit
+```
+
+The printout gives the three numbers worth checking:
+
+* `gamma` sets how local the pooling is. Larger values compare cells more
+  strictly, so each cell is pooled only with cells whose estimates are very
+  close. By default it is chosen by SURE.
+* `alpha` is the weight on the pooled estimates in the final blend. A value
+  near 0 means pooling is not expected to help; near 1 means the pooled
+  estimates are trusted almost fully. A large value is not by itself
+  evidence of groups.
+* `Estimated risk ratio` is SURE's estimate of the mean squared error of the
+  final estimates divided by that of the original ones. It is itself an
+  estimate, and an optimistic one, especially when `gamma` is chosen from the
+  data (see below).
+
+Because we simulated the data, we can compare with the truth:
+
+```{r}
+c(original = mean((estimate - truth)^2),
+  final = mean((coef(fit) - truth)^2))
+```
+
+`coef()` returns the final estimates. `coef(fit, "naive")` returns the
+originals and `as.data.frame()` puts them side by side:
+
+```{r}
+head(as.data.frame(fit))
+```
+
+## Starting from raw data
+
+If you have the underlying observations, `ewgroup_lm()` runs a least-squares
+regression in each cell, computes heteroskedasticity-robust (HC0) covariance
+matrices, and passes the results to `ewgroup()`. The formula works as in
+`lm()`, and `group` names the variable that defines the cells.
+
+```{r}
+set.seed(7)
+n_per <- 40
+school <- rep(1:50, each = n_per)
+slope <- c(0.5, 1, 1.5)[school %% 3 + 1]
+x <- rnorm(length(school))
+y <- 2 + slope * x + rnorm(length(school), sd = 1.5)
+students <- data.frame(y, x, school)
+
+fit_lm <- ewgroup_lm(y ~ x, data = students, group = school)
+summary(fit_lm)
+```
+
+With two coefficients per cell, `coef()` returns a matrix with one row per
+school. The intercept is 2 in every school, and pooling cuts the spread of
+the estimated intercepts across schools by about three quarters (compare
+`sd_estimate` and `sd_final` in the summary). Schools are pooled on both
+coefficients at once, mainly with schools whose slopes look similar, so the
+intercepts do not all move to the same value:
+
+```{r}
+head(coef(fit_lm))
+```
+
+For cell means, use `y ~ 1`.
+
+## Several coefficients per cell
+
+`ewgroup()` also accepts a matrix of estimates, one row per cell, with a
+covariance matrix for each cell, given as a list or as a `d x d x J` array.
+Distances between cells take the full covariance into account.
+
+```{r}
+B <- coef(fit_lm, "naive")
+V <- lapply(1:50, function(j) {
+  Xj <- cbind(1, x[school == j])
+  ej <- residuals(lm(y[school == j] ~ x[school == j]))
+  bread <- solve(crossprod(Xj))
+  bread %*% crossprod(Xj * ej) %*% bread
+})
+all.equal(coef(ewgroup(B, V)), coef(fit_lm), check.attributes = FALSE)
+```
+
+## Choosing gamma
+
+There are four ways to set `gamma`:
+
+* `gamma = "sure"` (the default) evaluates SURE at 20 values of `gamma`,
+  re-choosing `alpha` at each one. Among the values whose estimated risk is
+  within one standard error of the lowest, it keeps the smallest, which pools
+  most widely. This guards against a value that looks good only by chance.
+* `gamma = "sure_min"` keeps the value with the lowest estimated risk.
+* `gamma = "rule"` uses the fixed rule from the paper,
+  `0.2 / (d * max_j lambda_max(Sigma_hat[[j]]))`. `ewgroup_gamma()` returns
+  the same number.
+* A positive number is used as is.
+
+By default the grid has 20 values, evenly spaced on the log scale, from
+`0.005 / L` to `0.9 / L`, where `L = max_j lambda_max(Sigma_hat[[j]])`. To use
+other values, supply `gamma_grid`; each must be below `1 / L`.
+
+```{r}
+fit_rule <- ewgroup(estimate, se = se, gamma = "rule")
+c(sure = fit$gamma, rule = fit_rule$gamma)
+c(sure = mean((coef(fit) - truth)^2),
+  rule = mean((coef(fit_rule) - truth)^2))
+```
+
+`sure_path` stores the estimated risk ratio at each grid value and
+`se_diff`, the standard error of its difference from the lowest risk ratio.
+In the plot, the grey segment below each point has length `se_diff`. A value
+of `gamma` qualifies under the one-standard-error rule if its segment reaches
+the horizontal line at the minimum, and the smallest qualifying value is
+chosen (dashed line). Here only the minimizer, the largest value on the
+grid, qualifies, so it is chosen.
+
+```{r, fig.width = 5, fig.height = 3.5}
+path <- fit$sure_path
+plot(risk_ratio ~ gamma, data = path, log = "x", type = "b",
+     ylim = range(path$risk_ratio - path$se_diff, path$risk_ratio),
+     xlab = "gamma", ylab = "Estimated risk ratio")
+segments(path$gamma, path$risk_ratio - path$se_diff,
+         path$gamma, path$risk_ratio, col = "grey")
+abline(h = min(path$risk_ratio), col = "grey")
+abline(v = fit$gamma, lty = 2)
+```
+
+`summary()` notes when the chosen value is at either end of the grid, as it
+did for `fit_lm` above. At the top end, SURE preferred the most local pooling
+on offer; the default grid already ends at 90% of the upper limit `1 / L`, so
+there is little room to go further. At the bottom end, the pooled estimates
+are usually already close to the overall mean, so adding smaller values with
+`gamma_grid` changes little. A choice at the bottom end means that pooling
+toward the overall mean did about as well as anything on the grid. That
+happens when the true values are close together. With few cells it can also
+mean that the one-standard-error rule could not tell the more local values
+apart from wide pooling. Look at `sure_path`, or compare with
+`gamma = "sure_min"`.
+
+A word of caution. The theory in the paper treats `gamma` as fixed in
+advance. Choosing it from the data is the natural extension, but the formal
+guarantees do not yet cover it. If you need the setting covered by the
+theory, use `gamma = "rule"` or a number fixed before looking at the data.
+
+In simulations based on the paper's designs (run by the authors and not
+reported in the paper), with 80 or more cells the default was never worse on
+average than the cell-by-cell estimates, close to the rule of thumb where
+that rule works well, and much better where it does not, for example with
+well-separated groups and few observations per cell. With 40 or fewer cells
+the choice of `gamma` is noisy: in designs without groups the final estimates
+were up to 5 percent worse than the cell-by-cell estimates, and
+`gamma = "rule"` was often better. With 40 or fewer cells, `print()` adds a
+note suggesting the comparison.
+
+The reported risk ratio is itself an estimate. It is evaluated at the
+`alpha` that minimizes it and, when `gamma` is chosen by SURE, at a `gamma`
+chosen from the same estimates, so it tends to be optimistic. The gap is small with `gamma = "rule"` or a fixed number unless
+there are few cells. It is larger when `gamma` is chosen by SURE, often by a
+lot when there are few cells. Because SURE is noisy, the ratio can even be
+negative. When `gamma` is chosen by SURE, the printout adds a note to this
+effect.
+
+The package does not compute standard errors for the final estimates, and
+the standard errors of the original estimates do not apply to them.
+
+## Scale
+
+Only the covariance of each estimate matters, not how it is split between
+`sigma2` and `Sigma_hat`. The paper writes the covariance as
+\(\sigma^2 \hat\Sigma_j\) with \(\sigma^2 = J/n\); `ewgroup_lm()` follows
+that convention. When you call `ewgroup()` directly, it is simplest to pass
+ordinary variances or covariance matrices and leave `sigma2 = 1`. The split
+matters only if `gamma` is a number or `gamma_grid` is supplied.
+
+With several coefficients per cell, the distance between two cells adds up
+the differences in all coefficients, so the results depend on the units of
+the coefficients: rescaling one of them (for example, by measuring a
+regressor in different units) changes every final estimate, `alpha` and the
+risk ratio. Put the coefficients on comparable scales, for example by
+dividing each regressor by its standard deviation, before pooling.
+
+## Large problems
+
+Every cell is compared with every other cell, so the work grows with the
+square of the number of cells. With 10,000 cells and one coefficient per
+cell, one value of `gamma` takes about 1.5 seconds on one core of a laptop,
+and `gamma = "sure"` evaluates about 20 values. Memory grows linearly unless
+you ask for `return_weights = TRUE`, which stores the full `J x J` weight
+matrix.
+
+With 1,000 or more cells, `ewgroup()` uses half the available cores by
+default. Set `threads`, or `options(ewgroup.threads = ...)`, to change this.
+Results are identical for any number of threads.

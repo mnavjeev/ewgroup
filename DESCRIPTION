@@ -1,31 +1,36 @@
 Package: ewgroup
-Title: Exponentially Weighted Grouped-Heterogeneity Estimator
-Version: 0.2.0
+Title: Pooling Noisy Cell-Level Estimates by Similarity
+Version: 0.3.0
 Authors@R: c(
     person("Manu", "Navjeevan", email = "mnavjeevan@tamu.edu", role = c("aut", "cre")),
     person("Denis", "Chetverikov", role = "aut"),
     person("Andrei", "Voronin", role = "aut")
   )
-Author: Manu Navjeevan [aut, cre],
-  Denis Chetverikov [aut],
-  Andrei Voronin [aut]
-Maintainer: Manu Navjeevan <mnavjeevan@tamu.edu>
-Description: Implements an exponentially weighted estimator for grouped
-    heterogeneity in collections of noisy cell-specific estimates. The estimator
-    pools nearby preliminary estimates using covariance-adjusted exponential
-    weights and combines the pooled estimator with the naive estimator using a
-    feasible Stein unbiased risk estimate.
+Description: Implements the adaptive grouped-heterogeneity estimator of
+    Chetverikov, Navjeevan and Voronin (2026). Given noisy
+    estimates for many cells (for example schools, regions, or values of a
+    discrete covariate) and their covariance matrices, it pools each cell with
+    cells whose estimates are similar, corrects the bias this creates, and
+    uses Stein's unbiased risk estimate to choose how much pooling to apply.
+    Cell-level estimates can be supplied directly or computed from raw data
+    by least squares within each cell.
 License: MIT + file LICENSE
+URL: https://github.com/mnavjeev/ewgroup
+BugReports: https://github.com/mnavjeev/ewgroup/issues
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 7.2.2
 Depends:
     R (>= 4.1.0)
 Imports:
+    parallel,
     Rcpp,
     stats
 LinkingTo:
     Rcpp
 Suggests:
+    knitr,
+    rmarkdown,
     testthat (>= 3.0.0)
+VignetteBuilder: knitr
 Config/testthat/edition: 3

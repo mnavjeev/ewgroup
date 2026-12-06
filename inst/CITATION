@@ -1,0 +1,13 @@
+bibentry(
+  bibtype = "Unpublished",
+  title = "An Adaptive Grouped-Heterogeneity Estimator for Cross-Sectional Data",
+  author = c(person("Denis", "Chetverikov"), person("Manu", "Navjeevan"),
+             person("Andrei", "Voronin")),
+  year = "2026",
+  note = "Working paper",
+  textVersion = paste(
+    "Chetverikov, D., Navjeevan, M. and Voronin, A. (2026).",
+    "An Adaptive Grouped-Heterogeneity Estimator for Cross-Sectional Data.",
+    "Working paper."
+  )
+)
